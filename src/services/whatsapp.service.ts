@@ -137,6 +137,15 @@ interface BoomLikeError {
 export class WhatsAppService {
     private static readonly INITIAL_RECONNECT_DELAY_MS = 5_000;
     private static readonly MAX_RECONNECT_DELAY_MS = 120_000;
+    /**
+     * WhatsApp closes the socket with this code during the handshake when it no longer accepts the
+     * WhatsApp Web client version pinned by Baileys. No QR is ever emitted, so retrying forever is
+     * pointless - the dependency has to be updated.
+     */
+    private static readonly CLIENT_REJECTED_STATUS_CODE = 405;
+    private static readonly MAX_CLIENT_REJECTED_ATTEMPTS = 5;
+    /** A client rejection older than this does not count towards the retry cap (e.g. a manual reconnect). */
+    private static readonly CLIENT_REJECTED_WINDOW_MS = 10 * 60 * 1000;
     private static readonly SENT_MESSAGE_TTL_MS = 24 * 60 * 60 * 1000;
     private static readonly MAX_CACHED_SENT_MESSAGES = 500;
 
@@ -146,6 +155,8 @@ export class WhatsAppService {
     private messageSender: MessageSender;
     private isReconnecting = false;
     private reconnectAttempts = 0;
+    private clientRejectedAttempts = 0;
+    private lastClientRejectedAt?: number;
     private verboseMode = false;
     private onIncomingMessageRecorded?: (message: IncomingMessage) => void | Promise<void>;
     private saveCreds?: () => Promise<void>;
@@ -627,6 +638,8 @@ export class WhatsAppService {
 
         this.isReconnecting = false;
         this.reconnectAttempts = 0;
+        this.clientRejectedAttempts = 0;
+        this.lastClientRejectedAt = undefined;
         this.clearReconnectTimeout();
         await this.saveCreds?.();
         await this.sessionManager.markAuthStateAvailable();
@@ -691,6 +704,27 @@ export class WhatsAppService {
 
         if (this.verboseMode) {
             console.error(t('service.whatsapp.connectionClosed', { statusCode: statusCode ?? 'unknown', shouldReconnect: String(shouldReconnect) }));
+        }
+
+        if (statusCode === WhatsAppService.CLIENT_REJECTED_STATUS_CODE) {
+            const now = Date.now();
+            const isConsecutive = this.lastClientRejectedAt !== undefined
+                && now - this.lastClientRejectedAt <= WhatsAppService.CLIENT_REJECTED_WINDOW_MS;
+            this.clientRejectedAttempts = isConsecutive ? this.clientRejectedAttempts + 1 : 1;
+            this.lastClientRejectedAt = now;
+            fileLog(`[handleConnectionClosed] Client version rejected (${statusCode}) - attempt ${this.clientRejectedAttempts}/${WhatsAppService.MAX_CLIENT_REJECTED_ATTEMPTS}`);
+
+            if (this.clientRejectedAttempts >= WhatsAppService.MAX_CLIENT_REJECTED_ATTEMPTS) {
+                fileLog(`[handleConnectionClosed] Giving up after ${this.clientRejectedAttempts} rejections - WhatsApp no longer accepts the WhatsApp Web version pinned by baileys. Update whatsapp-pi, then reconnect.`);
+                this.cleanupSocket();
+                this.isReconnecting = false;
+                this.reconnectAttempts = 0;
+                this.clientRejectedAttempts = 0;
+                this.lastClientRejectedAt = undefined;
+                await this.sessionManager.setStatus('disconnected');
+                this.onStatusUpdate?.(t('service.whatsapp.unsupportedClient'));
+                return;
+            }
         }
 
         if (isBadMac) {

@@ -13,6 +13,7 @@ import { SessionCommandParser } from './src/services/session-command.parser.js';
 import { SessionCommandRouter } from './src/services/session-command.router.js';
 import { SessionQueryService } from './src/services/session-query.service.js';
 import { SessionTitleService } from './src/services/session-title.service.js';
+import { OutboundHttpService } from './src/services/outbound-http.service.js';
 import { SessionStateStore } from './src/services/session-state.store.js';
 import { initI18n, t } from './src/i18n.js';
 
@@ -47,6 +48,9 @@ export default function (pi: ExtensionAPI) {
 
     const sessionManager = new SessionManager();
     const whatsappService = new WhatsAppService(sessionManager);
+    const outboundHttpService = new OutboundHttpService(
+        (jid, text) => whatsappService.sendMessage(jid, text)
+    );
     const recentsService = new RecentsService(sessionManager);
     whatsappService.setRecentsService(recentsService);
     const logger = new WhatsAppPiLogger(false);
@@ -189,10 +193,16 @@ export default function (pi: ExtensionAPI) {
         await sessionManager.ensureInitialized();
         await recentsService.ensureInitialized();
         installGracefulShutdownHandlers();
+        const outboundHttpToken = process.env.WHATSAPP_PI_HTTP_TOKEN;
+        if (outboundHttpToken) {
+            const outboundHttpPort = Number(process.env.WHATSAPP_PI_HTTP_PORT ?? '7438');
+            await outboundHttpService.start(outboundHttpPort, outboundHttpToken);
+            logger.log(`[WhatsApp-Pi] Local outbound HTTP listening on 127.0.0.1:${outboundHttpPort}`);
+        }
         shutdownState.__whatsappPiShutdown = {
             installed: shutdownState.__whatsappPiShutdown?.installed ?? false,
             stop: async () => {
-                await whatsappService.stop();
+                await Promise.all([outboundHttpService.stop(), whatsappService.stop()]);
             }
         };
         whatsappService.setIncomingMessageRecorder(async (message) => {

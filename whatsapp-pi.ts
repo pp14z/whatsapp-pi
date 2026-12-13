@@ -49,7 +49,8 @@ export default function (pi: ExtensionAPI) {
     const sessionManager = new SessionManager();
     const whatsappService = new WhatsAppService(sessionManager);
     const outboundHttpService = new OutboundHttpService(
-        (jid, text) => whatsappService.sendMessage(jid, text)
+        (jid, text) => whatsappService.sendMessage(jid, text),
+        () => whatsappService.getStatus()
     );
     const recentsService = new RecentsService(sessionManager);
     whatsappService.setRecentsService(recentsService);

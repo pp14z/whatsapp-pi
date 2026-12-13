@@ -9,10 +9,17 @@ interface SendResult {
 
 type SendMessage = (jid: string, text: string) => Promise<SendResult>;
 
+/** Reports the WhatsApp session state so callers can tell "bridge up" from
+ * "bridge up and actually able to send". */
+type GetSessionStatus = () => string;
+
 export class OutboundHttpService {
     private server?: Server;
 
-    constructor(private readonly sendMessage: SendMessage) {}
+    constructor(
+        private readonly sendMessage: SendMessage,
+        private readonly getSessionStatus?: GetSessionStatus
+    ) {}
 
     get isListening(): boolean {
         return this.server?.listening ?? false;
@@ -30,7 +37,10 @@ export class OutboundHttpService {
         this.server = http.createServer(async (request, response) => {
             try {
                 if (request.method === 'GET' && request.url === '/health') {
-                    this.json(response, 200, { status: 'ok' });
+                    this.json(response, 200, {
+                        status: 'ok',
+                        whatsapp: this.getSessionStatus?.() ?? 'unknown',
+                    });
                     return;
                 }
                 if (request.method !== 'POST' || request.url !== '/send') {

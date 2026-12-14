@@ -101,19 +101,26 @@ export default function (pi: ExtensionAPI) {
 
     // Delivers a reply that a session-switching command persisted because the
     // runtime that owned the socket was torn down mid-command.
+    let flushingPendingReply = false;
     const flushPendingReply = async () => {
-        const pending = await sessionStateStore.readPendingReply();
-        if (!pending) return;
-        if (whatsappService.getStatus() !== 'connected') return;
-
+        if (flushingPendingReply) return;
+        flushingPendingReply = true;
         try {
-            const result = await whatsappService.sendMessage(pending.chatJid, pending.text);
-            if (result.success) {
-                await sessionStateStore.clearPendingReply();
-                logger.log('[WhatsApp-Pi] Delivered deferred session-switch reply.');
+            const pending = await sessionStateStore.readPendingReply();
+            if (!pending) return;
+            if (whatsappService.getStatus() !== 'connected') return;
+
+            try {
+                const result = await whatsappService.sendMessage(pending.chatJid, pending.text);
+                if (result.success) {
+                    await sessionStateStore.clearPendingReply();
+                    logger.log('[WhatsApp-Pi] Delivered deferred session-switch reply.');
+                }
+            } catch (error) {
+                logger.log(`[WhatsApp-Pi] Failed to deliver deferred session-switch reply: ${error instanceof Error ? error.message : String(error)}`);
             }
-        } catch (error) {
-            logger.log(`[WhatsApp-Pi] Failed to deliver deferred session-switch reply: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+            flushingPendingReply = false;
         }
     };
 
@@ -166,11 +173,11 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.setStatus('whatsapp', '| WhatsApp: Disconnected');
         whatsappService.setStatusCallback((status) => {
             ctx.ui.setStatus('whatsapp', formatFooterStatus(status));
-            // The socket opens asynchronously after start() resolves, so a reply
-            // deferred by a session switch can still be waiting here.
-            if (status === 'connected') {
-                void flushPendingReply();
-            }
+            // `status` is the localized footer label, not the connection state:
+            // ask the service. The socket opens asynchronously after start()
+            // resolves, so a reply deferred by a session switch is often still
+            // waiting when this fires; flushPendingReply no-ops unless connected.
+            void flushPendingReply();
         });
 
         // Keep the persisted active-session pointer in sync with the live session (FR-013).

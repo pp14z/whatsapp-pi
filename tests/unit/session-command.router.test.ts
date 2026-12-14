@@ -18,7 +18,7 @@ function info(overrides: Partial<SessionInfo>): SessionInfo {
     } as SessionInfo;
 }
 
-function makeRouter(options: { sessions?: SessionInfo[] } = {}) {
+function makeRouter(options: { sessions?: SessionInfo[]; failSend?: boolean } = {}) {
     const sent: Array<{ jid: string; text: string }> = [];
     const dispatched: string[] = [];
     const writes: unknown[] = [];
@@ -42,6 +42,9 @@ function makeRouter(options: { sessions?: SessionInfo[] } = {}) {
             clearPendingReply: async () => {}
         },
         sendMessage: async (jid: string, text: string) => {
+            if (options.failSend) {
+                throw new Error('WhatsApp not connected');
+            }
             sent.push({ jid, text });
         },
         dispatchCommand: (text: string) => {
@@ -223,19 +226,47 @@ describe('SessionCommandRouter', () => {
         expect(sent[0].text).toContain('not found');
     });
 
-    it('resumes a session by id and defers the reply to the new runtime', async () => {
+    it('resumes a session by id and delivers the recap before the switch', async () => {
         const { router, sent, writes, pending } = makeRouter({ sessions: [info({ id: 'target', name: 'target-session' })] });
         await router.executeInternal('resume jid target', fakeContext() as never);
         expect(writes).toHaveLength(1);
-        expect(sent).toHaveLength(0);
-        expect(pending[0].text).toContain('target-session');
+        expect(sent).toHaveLength(1);
+        expect(sent[0].text).toContain('target-session');
+        expect(pending).toHaveLength(0);
     });
 
     it('resumes a session by display name', async () => {
-        const { router, pending, writes } = makeRouter({ sessions: [info({ id: 'target', name: 'whatsapp-pi' })] });
+        const { router, sent, writes } = makeRouter({ sessions: [info({ id: 'target', name: 'whatsapp-pi' })] });
         await router.executeInternal('resume jid whatsapp-pi', fakeContext() as never);
         expect(writes).toHaveLength(1);
-        expect(pending[0].text).toContain('whatsapp-pi');
+        expect(sent[0].text).toContain('whatsapp-pi');
+    });
+
+    it('resumes a title that contains spaces', async () => {
+        const { router, sent, switches, writes } = makeRouter({
+            sessions: [info({ id: 'target', name: 'whatsapp fix' })]
+        });
+        const ctx = fakeContext();
+        await router.executeInternal('resume jid whatsapp fix', ctx as never);
+        expect(writes).toHaveLength(1);
+        expect(sent[0].text).toContain('whatsapp fix');
+        expect(ctx.switches).toEqual(['/projects/alpha/s.jsonl']);
+    });
+
+    it('strips quotes around a multi-word title', async () => {
+        const { router, sent } = makeRouter({ sessions: [info({ id: 'target', name: 'whatsapp fix' })] });
+        await router.executeInternal('resume jid "whatsapp fix"', fakeContext() as never);
+        expect(sent[0].text).toContain('whatsapp fix');
+    });
+
+    it('defers the recap when WhatsApp cannot send before the switch', async () => {
+        const { router, sent, pending } = makeRouter({
+            sessions: [info({ id: 'target', name: 'target-session' })],
+            failSend: true
+        });
+        await router.executeInternal('resume jid target', fakeContext() as never);
+        expect(sent).toHaveLength(0);
+        expect(pending[0].text).toContain('target-session');
     });
 
     it('reports an unknown session when the reference matches nothing', async () => {

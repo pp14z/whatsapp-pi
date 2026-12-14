@@ -1,6 +1,7 @@
-import type {
-    ExtensionCommandContext,
-    SessionMessageEntry
+import {
+    SessionManager,
+    type ExtensionCommandContext,
+    type SessionMessageEntry
 } from '@earendil-works/pi-coding-agent';
 import { t } from '../i18n.js';
 import {
@@ -29,6 +30,13 @@ export interface SessionCommandRouterDeps {
     store: SessionStateStore;
     /** Send a reply back to a WhatsApp chat. */
     sendMessage: (chatJid: string, text: string) => Promise<void>;
+    /**
+     * Send a reply and report whether WhatsApp accepted it. Used to deliver a
+     * `/resume` recap *before* the switch tears the socket down, instead of
+     * deferring it and hoping the replacement runtime reconnects promptly.
+     * Defaults to `sendMessage` + `true` when omitted.
+     */
+    sendMessageWithResult?: (chatJid: string, text: string) => Promise<boolean>;
     /** Trigger the internal `/wa-session` extension command so it runs with a command context. */
     dispatchCommand: (commandText: string) => void;
     /** Rename the active session (Pi extension API). */
@@ -96,6 +104,8 @@ export class SessionCommandRouter {
     private busy = false;
     private draining = false;
     private lastOrdered: SessionSummary[] = [];
+    /** Chat that owns the command currently running, so a switch can reply first. */
+    private currentChatJid: string | undefined;
 
     constructor(private readonly deps: SessionCommandRouterDeps) {
         this.createSessionFile = deps.createSessionFile ?? createProjectSessionFile;
@@ -188,9 +198,10 @@ export class SessionCommandRouter {
         const rest = tokens;
         const command: ParsedCommand = { kind: kind ?? 'unknown', raw: `/${kind ?? 'unknown'}`, args: rest };
 
+        this.currentChatJid = chatJid || undefined;
         try {
             const result = await this.runWithContext(command, rest, ctx);
-            if (chatJid) {
+            if (chatJid && result.message) {
                 if (result.changedActiveSession) {
                     // Switching sessions replaces the runtime that owns the WhatsApp
                     // socket, so sending now would race the teardown. Persist the
@@ -211,6 +222,7 @@ export class SessionCommandRouter {
                 await this.deps.sendMessage(chatJid, t('session.error', { error: message }));
             }
         } finally {
+            this.currentChatJid = undefined;
             this.resolveNextDispatch();
         }
     }
@@ -240,7 +252,9 @@ export class SessionCommandRouter {
     ): Promise<CommandResult> {
         switch (command.kind) {
             case 'resume':
-                return this.resume(rest[0], ctx);
+                // A session title may contain spaces: pass the whole remainder,
+                // not just the first word.
+                return this.resume(rest.join(' '), ctx);
             case 'new':
                 return this.newSession(rest.join(' ').trim(), ctx);
             case 'title':
@@ -260,24 +274,49 @@ export class SessionCommandRouter {
     }
 
     private async resume(target: string | undefined, ctx: ExtensionCommandContext): Promise<CommandResult> {
-        const summary = await this.resolveTarget(target);
+        // `/resume "some title"` and `/resume some title` both arrive here as the
+        // full argument string; strip the quotes the user may have typed.
+        const normalized = target?.trim().replace(/^["']+|["']+$/g, '').trim() || undefined;
+        const summary = await this.resolveTarget(normalized);
         if (!summary) {
-            return { ok: false, message: t('session.resume.unknown', { target: target ?? '' }), changedActiveSession: false };
+            return { ok: false, message: t('session.resume.unknown', { target: normalized ?? '' }), changedActiveSession: false };
         }
 
-        let recap = '';
+        // Build and send the recap BEFORE the switch: switching replaces the
+        // runtime that owns the WhatsApp socket, and the replacement does not
+        // always reconnect promptly, which used to leave the recap undelivered.
+        const recap = this.buildRecapForFile(summary);
+        const delivered = await this.trySend(this.currentChatJid, recap);
+
         await ctx.switchSession(summary.filePath, {
             withSession: async (replacementCtx) => {
                 await this.persistPointer(replacementCtx.sessionManager);
-                recap = this.buildRecap(replacementCtx.sessionManager, summary);
             }
         });
 
         return {
             ok: true,
-            message: recap || t('session.resume.switched', { title: summary.name ?? summary.sessionId }),
+            // Empty message = already delivered; the caller must not persist it.
+            message: delivered ? '' : recap || t('session.resume.switched', { title: summary.name ?? summary.sessionId }),
             changedActiveSession: true
         };
+    }
+
+    /** Best-effort immediate send; false means "persist it for later delivery". */
+    private async trySend(chatJid: string | undefined, text: string): Promise<boolean> {
+        if (!chatJid || !text) {
+            return false;
+        }
+        try {
+            if (this.deps.sendMessageWithResult) {
+                return await this.deps.sendMessageWithResult(chatJid, text);
+            }
+            await this.deps.sendMessage(chatJid, text);
+            return true;
+        } catch (error) {
+            this.deps.logger.log(`[WhatsApp-Pi] Could not send before the session switch: ${error instanceof Error ? error.message : String(error)}`);
+            return false;
+        }
     }
 
     private async newSession(args: string, ctx: ExtensionCommandContext): Promise<CommandResult> {
@@ -397,17 +436,27 @@ export class SessionCommandRouter {
         return cached ?? this.deps.query.findByReference(target);
     }
 
-    private buildRecap(sm: SessionManagerView, summary: SessionSummary): string {
-        const project = sm.getCwd() || summary.projectCwd;
-        const title = sm.getSessionName() ?? summary.name;
-        const messages = sm.getBranch()
-            .filter((entry): entry is SessionMessageEntry => entry.type === 'message')
-            .map((entry) => entry.message);
+    /** Recap (project, title, last exchange) for a session file, read from disk. */
+    private buildRecapForFile(summary: SessionSummary): string {
+        const lines: string[] = [];
+        let title: string | undefined = summary.name;
+        let project = summary.projectCwd;
+        let messages: SessionMessageEntry['message'][] = [];
+        try {
+            const sm = SessionManager.open(summary.filePath);
+            project = sm.getCwd() || project;
+            title = sm.getSessionName() ?? title;
+            messages = sm.getBranch()
+                .filter((entry): entry is SessionMessageEntry => entry.type === 'message')
+                .map((entry) => entry.message);
+        } catch (error) {
+            this.deps.logger.log(`[WhatsApp-Pi] Could not read the target session for a recap: ${error instanceof Error ? error.message : String(error)}`);
+        }
 
         const lastUser = [...messages].reverse().find((message) => message.role === 'user');
         const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
 
-        const lines = [t('session.resume.recap', { title: title ?? t('session.list.untitled'), project })];
+        lines.push(t('session.resume.recap', { title: title ?? t('session.list.untitled'), project }));
         if (lastUser) {
             lines.push(t('session.resume.lastUser', { text: truncate(messageText(lastUser), 200) }));
         }

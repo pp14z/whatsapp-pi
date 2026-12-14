@@ -684,5 +684,15 @@ export default function (pi: ExtensionAPI) {
         // fresh connection instead of invoking a dead callback.
         logger.log(`[WhatsApp-Pi] Session shutdown (${event.reason}); stopping WhatsApp service...`);
         await whatsappService.stop();
+
+        // A session switch does NOT re-run this extension's session_start (no
+        // reconnect is attempted in the surviving process), so the bridge stayed
+        // offline until something restarted the service — minutes of silence
+        // after every /resume. Exit instead: the tmux supervisor restarts Pi and
+        // the launcher resumes the pointer the switch already persisted.
+        if (event.reason === 'resume' || event.reason === 'new' || event.reason === 'fork') {
+            logger.log('[WhatsApp-Pi] Restarting Pi to reconnect after the session switch...');
+            setTimeout(() => process.exit(0), 2000);
+        }
     });
 }

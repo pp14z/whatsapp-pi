@@ -33,7 +33,15 @@ if [[ -f "$STATE_FILE" ]] && command -v node >/dev/null 2>&1; then
 
     if [[ -n "$resolved" ]]; then
         IFS=$'\t' read -r WORKING_DIRECTORY SESSION_FILE <<< "$resolved"
+        echo "[whatsapp-pi-tmux] resuming $SESSION_FILE in $WORKING_DIRECTORY"
+    else
+        echo "[whatsapp-pi-tmux] WARNING: $STATE_FILE exists but did not resolve to a live session; starting a fresh one" >&2
     fi
+elif [[ -n "${WHATSAPP_PI_STATE_FILE:-}" ]]; then
+    # An explicit override that does not exist is a misconfiguration: the
+    # extension only ever writes active-session.json, so a restart would silently
+    # lose the active session (silently, because nothing reads the flag back).
+    echo "[whatsapp-pi-tmux] WARNING: WHATSAPP_PI_STATE_FILE=$WHATSAPP_PI_STATE_FILE does not exist; starting a fresh session" >&2
 fi
 
 # systemd restarts this supervisor if Pi exits. The Pi process itself lives in tmux.

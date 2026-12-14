@@ -166,6 +166,11 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.setStatus('whatsapp', '| WhatsApp: Disconnected');
         whatsappService.setStatusCallback((status) => {
             ctx.ui.setStatus('whatsapp', formatFooterStatus(status));
+            // The socket opens asynchronously after start() resolves, so a reply
+            // deferred by a session switch can still be waiting here.
+            if (status === 'connected') {
+                void flushPendingReply();
+            }
         });
 
         // Keep the persisted active-session pointer in sync with the live session (FR-013).

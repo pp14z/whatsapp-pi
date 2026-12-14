@@ -69,6 +69,10 @@ export default function (pi: ExtensionAPI) {
         sendMessage: async (chatJid, text) => {
             await whatsappService.sendMessage(chatJid, text);
         },
+        sendMessageWithResult: async (chatJid, text) => {
+            const result = await whatsappService.sendMessage(chatJid, text);
+            return result.success;
+        },
         dispatchCommand: (commandText) => {
             pi.sendUserMessage(commandText, { expandPromptTemplates: true });
         },
@@ -238,6 +242,9 @@ export default function (pi: ExtensionAPI) {
             .find(entry => entry.type === "custom" && entry.customType === "whatsapp-state");
         const isWhatsappPiOn = pi.getFlag("whatsapp-pi-online") === true;
         const registered = await sessionManager.isRegistered();
+        // A session switch replaces this runtime; knowing the reason and the
+        // resolved flags makes a missing reconnect diagnosable from the log.
+        logger.log(`[WhatsApp-Pi] session_start (${event.reason}): online=${isWhatsappPiOn}, registered=${registered}`);
 
         if (savedStateEntry) {
             const data = (savedStateEntry as { data?: any }).data;

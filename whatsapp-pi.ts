@@ -669,6 +669,24 @@ export default function (pi: ExtensionAPI) {
                 } catch {
                     ctx.ui.notify(t("notify.replyFailed"), 'error');
                 }
+                return;
+            }
+
+            // A failed model call produces an assistant message with empty
+            // content and stopReason 'error' (e.g. provider quota 429). Stay
+            // silent and the chat just sees nothing — say what happened.
+            const failure = message as { stopReason?: string; errorMessage?: string };
+            if (outboundJid && !text && failure.stopReason === 'error') {
+                const reason = (failure.errorMessage ?? 'unknown error')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .slice(0, 300);
+                logger.log(`[WhatsApp-Pi] Model call failed, telling the chat: ${reason}`);
+                try {
+                    await whatsappService.sendMessage(outboundJid, `⚠️ No reply — the model call failed: ${reason}`);
+                } catch {
+                    ctx.ui.notify(t("notify.replyFailed"), 'error');
+                }
             }
         }
     });
